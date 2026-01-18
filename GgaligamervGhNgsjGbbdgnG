@@ -1,0 +1,318 @@
+repeat task.wait() until game:IsLoaded()
+
+-- =========================
+-- SERVICES
+-- =========================
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local StatsService = game:GetService("Stats")
+local Debris = game:GetService("Debris")
+local LocalPlayer = Players.LocalPlayer
+local workspace = game:GetService("Workspace")
+
+-- =========================
+-- STATE
+-- =========================
+local revertedRemotes = {}
+local originalMetatables = {}
+local Enabled = false
+local serverFireCounter = 0
+local localBurstCounter = 0
+local fps = 0
+local MAX_BURST = 2000
+local YIELD_EVERY = 10
+local HEARTBEAT_WAIT = 0.002
+local lastplayedd = 0
+local bypasscd = false
+local AnimationDelay = 1
+local AnimationCache = {}
+local Grab_Parry = nil
+
+-- =========================
+-- SWORDAPI ANIMATIONS
+-- =========================
+local SwordAPI = ReplicatedStorage:WaitForChild("Shared"):WaitForChild("SwordAPI")
+
+local function GetCharacter() return LocalPlayer.Character end
+local function GetHumanoid()
+    local char = GetCharacter()
+    return char and char:FindFirstChildOfClass("Humanoid")
+end
+
+local function StopAnimation(track)
+    local fade = track:GetAttribute("StopFadeTime") or 0.1
+    track:Stop(fade)
+end
+
+local function PlayGrabAnimation(track)
+    local fade = track:GetAttribute("PlayFadeTime") or 0
+    local weight = track:GetAttribute("PlayWeight") or 1
+    local speed = track:GetAttribute("PlaySpeed") or 1
+    track:Play(fade, weight, speed)
+end
+
+local function GetParryAnimation()
+    local char = GetCharacter()
+    if not char then return nil end
+
+    local currentSword = char:GetAttribute("CurrentlyEquippedSword")
+    if not currentSword then 
+        return SwordAPI.Collection.Default:FindFirstChild("GrabParry")
+    end
+
+    if AnimationCache[currentSword] then return AnimationCache[currentSword] end
+
+    local success, swordData = pcall(function()
+        return ReplicatedStorage.Shared.ReplicatedInstances.Swords.GetSword:Invoke(currentSword)
+    end)
+
+    if not success or type(swordData) ~= "table" then
+        AnimationCache[currentSword] = SwordAPI.Collection.Default:FindFirstChild("GrabParry")
+        return AnimationCache[currentSword]
+    end
+
+    local swordCollection = SwordAPI.Collection
+    for _, obj in pairs(swordCollection:GetChildren()) do
+        if obj.Name == swordData.AnimationType then
+            local anim = obj:FindFirstChild("GrabParry") or obj:FindFirstChild("Grab")
+            if anim then
+                AnimationCache[currentSword] = anim
+                return anim
+            end
+        end
+    end
+
+    AnimationCache[currentSword] = SwordAPI.Collection.Default:FindFirstChild("GrabParry")
+    return AnimationCache[currentSword]
+end
+
+local function PlayParry_Animation()
+    local humanoid = GetHumanoid()
+    if not humanoid then return end
+
+    local animation = GetParryAnimation()
+    if not animation then return end
+
+    for _, track in pairs(humanoid.Animator:GetPlayingAnimationTracks()) do
+        if track.Name == "GrabParry" or track.Name == "Grab" then
+            track.TimePosition = 0
+            StopAnimation(track)
+        elseif track.Name == "SuccessParry" or track.Name == "Success" then
+            StopAnimation(track)
+        end
+    end
+
+    Grab_Parry = humanoid.Animator:LoadAnimation(animation)
+    PlayGrabAnimation(Grab_Parry)
+end
+
+local function SpamParry_Animation()
+    if (os.clock() - lastplayedd) >= (AnimationDelay - 0.8) or bypasscd then
+        lastplayedd = os.clock()
+        bypasscd = false
+        PlayParry_Animation()
+    end
+end
+
+ReplicatedStorage.Remotes.ParrySuccess.OnClientEvent:Connect(function()
+    bypasscd = true
+    local humanoid = GetHumanoid()
+    if humanoid then
+        for _, track in pairs(humanoid.Animator:GetPlayingAnimationTracks()) do
+            if track.Name == "GrabParry" or track.Name == "Grab" then
+                StopAnimation(track)
+            end
+        end
+    end
+end)
+
+-- =========================
+-- REMOTE HOOK
+-- =========================
+local function SafeFire(remote,args)
+    local ok = pcall(function()
+        if remote:IsA("RemoteEvent") then
+            remote:FireServer(unpack(args))
+        elseif remote:IsA("RemoteFunction") then
+            remote:InvokeServer(unpack(args))
+        end
+    end)
+    if ok then serverFireCounter += 1 end
+end
+
+local function hookRemote(remote)
+    if revertedRemotes[remote] then return end
+    local meta = getrawmetatable(remote)
+    if originalMetatables[meta] then return end
+    originalMetatables[meta] = true
+
+    setreadonly(meta,false)
+    local oldIndex = meta.__index
+    meta.__index = function(self,key)
+        if key=="FireServer" or key=="InvokeServer" then
+            return function(_,...)
+                local args={...}
+                revertedRemotes[self]=args
+                return oldIndex(self,key)(_,unpack(args))
+            end
+        end
+        return oldIndex(self,key)
+    end
+    setreadonly(meta,true)
+end
+
+for _,r in pairs(ReplicatedStorage:GetChildren()) do
+    if r:IsA("RemoteEvent") or r:IsA("RemoteFunction") then
+        hookRemote(r)
+    end
+end
+
+ReplicatedStorage.ChildAdded:Connect(function(r)
+    if r:IsA("RemoteEvent") or r:IsA("RemoteFunction") then
+        hookRemote(r)
+    end
+end)
+
+-- =========================
+-- MANUAL SPAM (Adaptive FPS + Ping 200–400 ms + ON/OFF)
+-- =========================
+local TARGET_CPS = MAX_BURST
+
+local function FireParrySpam()
+    task.spawn(function()
+        local lastTime = tick()
+        while true do
+            if not Enabled then break end
+
+            local now = tick()
+            local dt = now - lastTime
+            if dt > 0 then
+                fps = 1 / dt
+
+                -- ambil ping server
+                local ping = StatsService.Network.ServerStatsItem["Data Ping"]:GetValue() or 0
+                local pingMultiplier = 1
+                if ping > 100 then
+                    pingMultiplier = math.clamp(200 / math.max(ping,1),0.5,1)
+                end
+
+                local burstThisFrame = math.max(1, math.floor(TARGET_CPS / fps * pingMultiplier))
+
+                for remote, args in pairs(revertedRemotes) do
+                    for i = 1, burstThisFrame do
+                        if not Enabled then break end
+                        SafeFire(remote, args)
+                        SpamParry_Animation()
+                        localBurstCounter += 1
+                        if i % YIELD_EVERY == 0 then
+                            task.wait()
+                        end
+                    end
+                end
+
+                lastTime = now
+            end
+            task.wait()
+        end
+    end)
+end
+
+-- =========================
+-- UI
+-- =========================
+local ScreenGui = Instance.new("ScreenGui")
+ScreenGui.Name = "MiniHUDManualSpam"
+ScreenGui.ResetOnSpawn = false
+ScreenGui.Parent = game.CoreGui
+
+local Frame = Instance.new("Frame")
+Frame.Size = UDim2.new(0,200,0,70)
+Frame.Position = UDim2.new(0.8,0,0.05,0)
+Frame.BackgroundColor3 = Color3.fromRGB(0,0,0)
+Frame.BackgroundTransparency = 0.2
+Frame.BorderSizePixel = 0
+Frame.Active = true
+Frame.Draggable = true
+Frame.Parent = ScreenGui
+
+local UICorner = Instance.new("UICorner",Frame)
+UICorner.CornerRadius = UDim.new(0,10)
+
+local StatsLabel = Instance.new("TextLabel")
+StatsLabel.Size = UDim2.new(1,-10,1,-65)
+StatsLabel.Position = UDim2.new(0,5,0,5)
+StatsLabel.BackgroundTransparency = 1
+StatsLabel.TextColor3 = Color3.fromRGB(255,0,0)
+StatsLabel.Font = Enum.Font.Gotham
+StatsLabel.TextSize = 12
+StatsLabel.TextXAlignment = Enum.TextXAlignment.Left
+StatsLabel.TextYAlignment = Enum.TextYAlignment.Top
+StatsLabel.Text = "T"
+StatsLabel.Parent = Frame
+
+local Toggle = Instance.new("TextButton")
+Toggle.Size = UDim2.new(0.8,0,0,30)
+Toggle.Position = UDim2.new(0.1,0,0.85,0)
+Toggle.BackgroundColor3 = Color3.fromRGB(255,0,0)
+Toggle.BackgroundTransparency = 0.5
+Toggle.TextColor3 = Color3.fromRGB(0,0,0)
+Toggle.Font = Enum.Font.Gotham
+Toggle.TextSize = 14
+Toggle.Text = "Toggle Spam"
+Toggle.Parent = Frame
+
+local ToggleCorner = Instance.new("UICorner",Toggle)
+ToggleCorner.CornerRadius = UDim.new(0,8)
+
+Toggle.MouseButton1Click:Connect(function()
+    Enabled = not Enabled
+    Toggle.Text = Enabled and "Spam ON" or "Spam OFF"
+    if Enabled then
+        FireParrySpam()
+    end
+end)
+
+-- =========================
+-- NO RENDER / OPTIMASI FPS
+-- =========================
+local Connections_Manager = {}
+
+local function toggleNoRender(state)
+    if LocalPlayer.PlayerScripts:FindFirstChild("EffectScripts") then
+        LocalPlayer.PlayerScripts.EffectScripts.ClientFX.Disabled = state
+    end
+    if state then
+        Connections_Manager['No Render'] = workspace.Runtime.ChildAdded:Connect(function(Value)
+            Debris:AddItem(Value, 0)
+        end)
+    else
+        if Connections_Manager['No Render'] then
+            Connections_Manager['No Render']:Disconnect()
+            Connections_Manager['No Render'] = nil
+        end
+    end
+end
+
+toggleNoRender(true)
+
+-- =========================
+-- STATS UPDATE + CPS
+-- =========================
+local lastServerFire = 0
+task.spawn(function()
+    while true do
+        task.wait(0.2)
+        local ping = StatsService.Network.ServerStatsItem["Data Ping"]:GetValue() or 0
+        local cps = math.floor((serverFireCounter - lastServerFire) / 0.2)
+        lastServerFire = serverFireCounter
+        StatsLabel.Text = string.format(
+            "•FPS: %.1f\n•Ping: %d ms\n•MaxCPS: %d\n•CPS: %d",
+            fps,
+            ping,
+            MAX_BURST,
+            cps
+        )
+        localBurstCounter = 0
+    end
+end)
